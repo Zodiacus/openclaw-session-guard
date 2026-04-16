@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+OPENCLAW_USER = os.environ.get("OPENCLAW_USER", "atinoco")
+CAP = int(os.environ.get("OPENCLAW_LOCAL_CONTEXT_CAP", "32768"))
+LOCAL_MODELS = set(
+    x.strip()
+    for x in os.environ.get(
+        "OPENCLAW_LOCAL_MODELS",
+        "gemma4:e4b,qwen3.5:9b,gemma4:26b",
+    ).split(",")
+    if x.strip()
+)
+RESTART_MODE = os.environ.get("OPENCLAW_RESTART_MODE", "none").strip().lower()
+RESTART_UNIT = os.environ.get("OPENCLAW_RESTART_UNIT", "openclaw-gateway.service").strip()
+RESTART_COMMAND = os.environ.get("OPENCLAW_RESTART_COMMAND", "openclaw gateway restart").strip()
+
+HOME = Path(f"/home/{OPENCLAW_USER}")
+AGENTS_DIR = HOME / ".openclaw" / "agents"
+TIMESTAMP = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+OVERRIDE_FIELDS = [
+    "providerOverride",
+    "modelOverride",
+    "modelOverrideSource",
+    "authProfileOverride",
+    "authProfileOverrideSource",
+    "authProfileOverrideCompactionCount",
+    "fallbackNoticeSelectedModel",
+    "fallbackNoticeActiveModel",
+    "fallbackNoticeReason",
+]
+
+
+def log(msg: str) -> None:
+    print(f"[openclaw-session-guard] {msg}")
+
+
+def backup_file(path: Path) -> Path:
+    bak = path.with_name(f"{path.name}.bak-{TIMESTAMP}")
+    shutil.copy2(path, bak)
+    return bak
+
+
+def load_json(path: Path):
+    return json.loads(path.read_text())
+
+
+def save_json(path: Path, data) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def validate_json(path: Path) -> None:
+    json.loads(path.read_text())
+
+
+def is_local_session_obj(obj: dict) -> bool:
+    model = str(obj.get("model", "") or "")
+    model_override = str(obj.get("modelOverride", "") or "")
+    provider_override = str(obj.get("providerOverride", "") or "")
+    auth_override = str(obj.get("authProfileOverride", "") or "")
+    return (
+        model in LOCAL_MODELS
+        or model_override in LOCAL_MODELS
+        or provider_override == "ollama"
+        or auth_override.startswith("ollama:")
+    )
+
+
+def patch_models_json(path: Path) -> int:
+    if not path.exists():
+        return 0
+
+    data = load_json(path)
+    changed = 0
+
+    providers = data.get("providers", {})
+    ollama = providers.get("ollama", {})
+    for model in ollama.get("models", []):
+        mid = model.get("id")
+        cw = model.get("contextWindow")
+        if mid in LOCAL_MODELS and isinstance(cw, int) and cw > CAP:
+            model["contextWindow"] = CAP
+            changed += 1
+
+    if changed:
+        bak = backup_file(path)
+        save_json(path, data)
+        validate_json(path)
+        log(f"patched {changed} model contextWindow entries in {path} (backup: {bak})")
+
+    return changed
+
+
+def patch_sessions_json(path: Path, agent_name: str) -> int:
+    if not path.exists():
+        return 0
+
+    data = load_json(path)
+    changed = 0
+    file_needs_write = False
+
+    if agent_name == "main" and "agent:main:main" in data:
+        removed = data.pop("agent:main:main", None)
+        file_needs_write = True
+        changed += 1
+        removed_model = removed.get("model") if isinstance(removed, dict) else None
+        log(
+            f"removed recreated legacy session agent:main:main from {path} "
+            f"(model={removed_model})"
+        )
+
+    for key, obj in list(data.items()):
+        if not isinstance(obj, dict):
+            continue
+        if not is_local_session_obj(obj):
+            continue
+
+        local_change = False
+
+        ctx = obj.get("contextTokens")
+        if isinstance(ctx, int) and ctx > CAP:
+            obj["contextTokens"] = CAP
+            local_change = True
+
+        for field in OVERRIDE_FIELDS:
+            if field in obj:
+                obj.pop(field, None)
+                local_change = True
+
+        if local_change:
+            changed += 1
+            file_needs_write = True
+            log(f"sanitized session {key} in {path}")
+
+    if file_needs_write:
+        bak = backup_file(path)
+        save_json(path, data)
+        validate_json(path)
+        log(f"wrote sanitized session file {path} (backup: {bak})")
+
+    return changed
+
+
+def gateway_service_exists(unit: str) -> bool:
+    result = subprocess.run(
+        ["systemctl", "status", unit],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode in (0, 3, 4)
+
+
+def restart_gateway() -> bool:
+    if RESTART_MODE == "none":
+        log("restart mode is none, skipping gateway restart")
+        return True
+
+    if RESTART_MODE == "systemctl":
+        if not RESTART_UNIT:
+            log("restart mode systemctl selected but OPENCLAW_RESTART_UNIT is empty")
+            return False
+        if not gateway_service_exists(RESTART_UNIT):
+            log(f"{RESTART_UNIT} not found, skipping restart")
+            return False
+        result = subprocess.run(
+            ["systemctl", "restart", RESTART_UNIT],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if result.returncode == 0:
+            log(f"restarted {RESTART_UNIT}")
+            return True
+        log(f"failed to restart {RESTART_UNIT}: {result.stdout.strip()}")
+        return False
+
+    if RESTART_MODE == "command":
+        if not RESTART_COMMAND:
+            log("restart mode command selected but OPENCLAW_RESTART_COMMAND is empty")
+            return False
+        result = subprocess.run(
+            RESTART_COMMAND,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if result.returncode == 0:
+            log(f"restart command succeeded: {RESTART_COMMAND}")
+            return True
+        log(f"restart command failed ({RESTART_COMMAND}): {result.stdout.strip()}")
+        return False
+
+    log(f"unknown restart mode: {RESTART_MODE}")
+    return False
+
+
+def main() -> int:
+    if not AGENTS_DIR.exists():
+        log(f"agents directory not found: {AGENTS_DIR}")
+        return 1
+
+    total_changes = 0
+    for agent_dir in sorted(AGENTS_DIR.iterdir()):
+        if not agent_dir.is_dir():
+            continue
+        agent_name = agent_dir.name
+        total_changes += patch_models_json(agent_dir / "agent" / "models.json")
+        total_changes += patch_sessions_json(agent_dir / "sessions" / "sessions.json", agent_name)
+
+    if total_changes:
+        log(f"total repairs applied: {total_changes}")
+        restart_gateway()
+    else:
+        log("no repairs needed")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
